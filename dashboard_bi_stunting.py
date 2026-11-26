@@ -6,6 +6,9 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import LabelEncoder
+from xgboost import XGBClassifier
 
 st.set_page_config(
     page_title="Dashboard BI Stunting Balita — Improving Health Care & Reducing Costs",
@@ -14,9 +17,10 @@ st.set_page_config(
 )
 
 # ------------------------------------------------------------------------------
-# HELPER: LOAD DATA & MODEL (OTOMATIS DARI CSV / XLSX + MODEL ARTIFACTS)
+# HELPER: LOAD DATASET & MODEL (TAHAN PERBEDAAN VERSI PYTHON / XGBOOST)
 # ------------------------------------------------------------------------------
-MODEL_PATH = "model_artifacts/model_xgb_stunting.joblib"
+MODEL_JSON_PATH = "model_artifacts/model_xgb_stunting.json"
+MODEL_JOBLIB_PATH = "model_artifacts/model_xgb_stunting.joblib"
 META_PATH = "model_artifacts/model_metadata.json"
 DATA_CANDIDATES = [
     "stunting_dashboard_data.csv",
@@ -26,18 +30,8 @@ DATA_CANDIDATES = [
 ]
 
 
-@st.cache_resource
-def load_model_and_meta():
-    if not (os.path.exists(MODEL_PATH) and os.path.exists(META_PATH)):
-        return None, None
-    model = joblib.load(MODEL_PATH)
-    with open(META_PATH, "r", encoding="utf-8") as f:
-        meta = json.load(f)
-    return model, meta
-
-
 @st.cache_data
-def load_dataset(_model, _meta):
+def load_raw_dataset():
     data_path = next((p for p in DATA_CANDIDATES if os.path.exists(p)), None)
     if data_path is None:
         return None, None
@@ -50,8 +44,89 @@ def load_dataset(_model, _meta):
         df["is_stunted"] = (df["Malnutrition_Status"].astype(str).str.lower() == "stunted").astype(int)
     if "Stunting_Label" not in df.columns and "is_stunted" in df.columns:
         df["Stunting_Label"] = df["is_stunted"].map({1: "Stunted", 0: "Non-Stunted"})
+    return df, data_path
 
-    # Hitung risk_prob & risk_category otomatis jika belum ada di CSV
+
+@st.cache_resource
+def load_or_train_model(df_for_fallback):
+    # 1. Coba muat metadata terlebih dahulu jika ada
+    meta = None
+    if os.path.exists(META_PATH):
+        with open(META_PATH, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+
+    # 2. Prioritas 1: muat format native XGBoost JSON (aman lintas versi Python/XGBoost)
+    if os.path.exists(MODEL_JSON_PATH) and meta is not None:
+        try:
+            m = XGBClassifier()
+            m.load_model(MODEL_JSON_PATH)
+            return m, meta
+        except Exception:
+            pass
+
+    # 3. Prioritas 2: muat joblib jika versi XGBoost cocok
+    if os.path.exists(MODEL_JOBLIB_PATH) and meta is not None:
+        try:
+            m = joblib.load(MODEL_JOBLIB_PATH)
+            return m, meta
+        except Exception:
+            pass
+
+    # 4. Fallback otomatis (~1-2 detik): latih ulang model XGBoost Skenario B persis sama & simpan ke JSON
+    if df_for_fallback is None:
+        return None, None
+
+    cat_base = [c for c in ["Exclusive_Breastfeeding", "Recent_Diarrhea", "Sanitation_Facility", "Wealth_Index"] if c in df_for_fallback.columns]
+    num_cols = [c for c in [
+        "Current_Weight_kg", "Height_cm", "MUAC_cm",
+        "Weight_for_Age_Z", "Height_for_Age_Z", "Weight_for_Height_Z",
+        "Child_Age_Months", "Birth_Weight_kg", "Mother_Age", "Mother_BMI",
+        "ANC_Visits", "Breastfeeding_Duration", "Dietary_Diversity_Score",
+        "Meal_Frequency", "Distance_to_Health_Center_km", "Household_Monthly_Income",
+    ] if c in df_for_fallback.columns]
+
+    df_enc = df_for_fallback.copy()
+    label_mappings = {}
+    encoded_cats = []
+    for col in cat_base:
+        le = LabelEncoder()
+        enc_col = f"{col}_encoded"
+        df_enc[enc_col] = le.fit_transform(df_enc[col].astype(str))
+        label_mappings[col] = {cls: int(idx) for idx, cls in enumerate(le.classes_)}
+        encoded_cats.append(enc_col)
+
+    feat_cols = num_cols + encoded_cats
+    X = df_enc[feat_cols]
+    y = df_enc["is_stunted"]
+    X_tr, _, y_tr, _ = train_test_split(X, y, test_size=0.20, random_state=42, stratify=y)
+    spw = (y_tr == 0).sum() / max((y_tr == 1).sum(), 1)
+
+    m = XGBClassifier(
+        n_estimators=100, learning_rate=0.1, max_depth=5,
+        scale_pos_weight=spw, eval_metric="logloss", random_state=42, n_jobs=-1
+    )
+    m.fit(X_tr, y_tr)
+
+    meta = {
+        "feature_cols": feat_cols,
+        "numeric_cols": num_cols,
+        "categorical_cols": cat_base,
+        "label_mappings": label_mappings,
+        "thresholds": {"low_max": 0.30, "high_min": 0.70},
+    }
+    try:
+        os.makedirs("model_artifacts", exist_ok=True)
+        m.save_model(MODEL_JSON_PATH)
+        with open(META_PATH, "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2)
+    except Exception:
+        pass
+    return m, meta
+
+
+@st.cache_data
+def enrich_with_risk(df, _model, _meta):
+    df = df.copy()
     if "risk_prob" not in df.columns and _model is not None and _meta is not None:
         df_tmp = df.copy()
         for col, mapping in _meta["label_mappings"].items():
@@ -67,11 +142,12 @@ def load_dataset(_model, _meta):
             "Risiko Rendah",
             np.where(df["risk_prob"] <= 0.70, "Risiko Sedang", "Risiko Tinggi"),
         )
-    return df, data_path
+    return df
 
 
-model, meta = load_model_and_meta()
-df_all, loaded_file = load_dataset(model, meta)
+df_raw, loaded_file = load_raw_dataset()
+model, meta = load_or_train_model(df_raw)
+df_all = enrich_with_risk(df_raw, model, meta) if df_raw is not None else None
 
 st.title("Dashboard Business Intelligence: Determinan, Prediksi & Optimasi Intervensi Stunting Balita")
 st.caption(
@@ -81,10 +157,9 @@ st.caption(
 
 if df_all is None or model is None:
     st.warning(
-        "File dataset atau model belum lengkap di folder aplikasi ini. Pastikan struktur folder proyek berisi:\n"
-        "- `dashboard_bi_stunting.py`\n"
-        "- `stunting_cleaned.csv` (atau `stunting_dashboard_data.csv` / `stunting_cleaned.csv.xlsx`)\n"
-        "- `model_artifacts/model_xgb_stunting.joblib` dan `model_artifacts/model_metadata.json`"
+        "File dataset belum ditemukan di folder aplikasi ini. Pastikan file `stunting_cleaned.csv` "
+        "(atau `stunting_cleaned.csv.xlsx` / `stunting_dashboard_data.csv`) berada satu folder "
+        "dengan `dashboard_bi_stunting.py`."
     )
     st.stop()
 
@@ -132,7 +207,6 @@ prev_pct = (n_stunted / n_total) * 100
 n_high = int((df_f["risk_category"] == "Risiko Tinggi").sum()) if "risk_category" in df_f.columns else 0
 high_pct = (n_high / n_total) * 100
 
-# Hitung penghematan cepat dengan asumsi default (0.5 / 2.0 / 3.5 Jt)
 cost_map_default = {"Risiko Rendah": 0.5, "Risiko Sedang": 2.0, "Risiko Tinggi": 3.5}
 blanket_m = (n_total * 3.5) / 1000.0
 bi_m = (df_f["risk_category"].map(cost_map_default).sum()) / 1000.0 if "risk_category" in df_f.columns else blanket_m
@@ -235,7 +309,6 @@ with tab2:
 with tab3:
     st.subheader("Performa Model Klasifikasi (Skenario A vs B) & Simulasi Skrining Balita")
 
-    # Tampilkan tabel performa Skenario A vs B (dari CSV jika ada, atau angka terverifikasi)
     perf_csv = "output_tabel/Tabel_4_8_Perbandingan_Skenario_A_vs_B.csv"
     if os.path.exists(perf_csv):
         df_perf = pd.read_csv(perf_csv)
@@ -299,7 +372,6 @@ with tab3:
         X_new = pd.DataFrame([[inp[c] for c in feature_cols]], columns=feature_cols)
         prob = float(model.predict_proba(X_new)[0, 1])
 
-        # Clinical Safety Override sesuai Permenkes No. 2 Tahun 2020 (TB/U < -3 SD = Severely Stunted)
         override_note = ""
         if prob >= 0.70 or haz < -3.0:
             tier = "RISIKO TINGGI (Prioritas Medis)"
