@@ -1,488 +1,720 @@
-import json
 import os
-import joblib
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder
+from scipy import stats
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
+    precision_score,
+    recall_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 
 st.set_page_config(
-    page_title="Dashboard BI Stunting Balita — Improving Health Care & Reducing Costs",
-    page_icon="🩺",
+    page_title="Dashboard BI Stunting 38 Provinsi Indonesia & Crosscheck APBN RI",
+    page_icon="🇮🇩",
     layout="wide",
 )
 
 # ------------------------------------------------------------------------------
-# HELPER: LOAD DATASET & MODEL (TAHAN PERBEDAAN VERSI PYTHON / XGBOOST)
+# DATA RESMI 38 PROVINSI INDONESIA (FALLBACK TERVERIFIKASI + AUTO-LOAD CSV)
+# Sumber: SSGI 2024 Kemenkes, SKI 2023 BKPK, BPS Susenas 2025 & Maret 2026
 # ------------------------------------------------------------------------------
-MODEL_JSON_PATH = "model_artifacts/model_xgb_stunting.json"
-MODEL_JOBLIB_PATH = "model_artifacts/model_xgb_stunting.joblib"
-META_PATH = "model_artifacts/model_metadata.json"
 DATA_CANDIDATES = [
-    "stunting_dashboard_data.csv",
-    "stunting_cleaned.csv",
-    "stunting_cleaned.csv.xlsx",
-    "stunting_cleaned.xlsx",
+    "dataset_stunting_38_provinsi_indonesia_clean.csv",
+    "Hasil_Simulasi_APBN_38_Provinsi.csv",
+    "data/dataset_stunting_38_provinsi_indonesia_clean.csv",
 ]
 
+EMBEDDED_38_PROVINSI = [
+    ("ACEH", 28.6, 29.4, 145736, 82.21, 92.06, 71.15, 12.34),
+    ("SUMATERA UTARA", 22.0, 18.9, 316368, 87.47, 93.24, 76.89, 7.10),
+    ("SUMATERA BARAT", 24.9, 23.6, 128090, 74.59, 87.26, 63.70, 5.27),
+    ("RIAU", 20.1, 13.6, 119559, 91.21, 92.17, 80.22, 6.19),
+    ("JAMBI", 17.1, 13.5, 55484, 85.88, 82.46, 68.42, 6.67),
+    ("SUMATERA SELATAN", 15.9, 20.3, 117872, 85.50, 86.82, 65.74, 9.50),
+    ("BENGKULU", 18.8, 20.2, 34668, 85.75, 70.47, 57.97, 11.83),
+    ("LAMPUNG", 15.9, 14.9, 126853, 87.29, 85.13, 68.78, 9.31),
+    ("KEP. BANGKA BELITUNG", 20.1, 20.6, 26196, 96.45, 83.54, 33.13, 4.75),
+    ("KEP. RIAU", 15.0, 16.8, 29133, 90.96, 94.60, 59.03, 4.09),
+    ("DKI JAKARTA", 17.3, 17.6, 128788, 93.98, 99.98, 37.71, 3.96),
+    ("JAWA BARAT", 15.9, 21.7, 638171, 76.20, 95.84, 58.46, 6.54),
+    ("JAWA TENGAH", 17.1, 20.7, 485759, 87.51, 95.73, 74.74, 9.21),
+    ("DI YOGYAKARTA", 17.4, 18.0, 42431, 96.94, 97.33, 88.31, 9.70),
+    ("JAWA TIMUR", 14.7, 17.7, 430661, 88.26, 97.30, 76.68, 9.06),
+    ("BANTEN", 21.1, 24.0, 209542, 90.71, 96.03, 69.14, 5.38),
+    ("BALI", 8.7, 7.2, 27961, 98.20, 98.75, 85.73, 3.44),
+    ("NUSA TENGGARA BARAT", 29.8, 24.6, 153627, 88.29, 96.29, 71.49, 11.17),
+    ("NUSA TENGGARA TIMUR", 37.0, 37.9, 214084, 80.80, 89.86, 62.27, 17.52),
+    ("KALIMANTAN BARAT", 26.8, 24.5, 134328, 88.37, 84.32, 74.26, 5.78),
+    ("KALIMANTAN TENGAH", 22.1, 23.5, 54907, 83.14, 80.58, 66.44, 5.09),
+    ("KALIMANTAN SELATAN", 22.9, 24.7, 83610, 86.80, 78.27, 63.40, 3.63),
+    ("KALIMANTAN TIMUR", 22.2, 22.9, 73275, 92.57, 88.45, 76.87, 5.14),
+    ("KALIMANTAN UTARA", 17.6, 17.4, 11532, 86.00, 91.59, 74.86, 5.18),
+    ("SULAWESI UTARA", 20.8, 21.3, 42035, 87.72, 94.86, 76.84, 6.32),
+    ("SULAWESI TENGAH", 26.1, 27.2, 70943, 79.62, 87.55, 65.19, 10.46),
+    ("SULAWESI SELATAN", 23.3, 27.4, 185706, 94.19, 93.25, 78.67, 7.24),
+    ("SULAWESI TENGGARA", 26.1, 30.0, 70513, 91.96, 94.91, 80.11, 10.02),
+    ("GORONTALO", 23.8, 26.9, 25617, 84.70, 95.95, 75.75, 12.16),
+    ("SULAWESI BARAT", 35.4, 30.3, 51932, 85.98, 83.00, 66.28, 10.00),
+    ("MALUKU", 28.4, 28.4, 52275, 83.09, 92.83, 69.15, 14.91),
+    ("MALUKU UTARA", 23.2, 23.7, 29032, 84.12, 90.01, 74.49, 5.79),
+    ("PAPUA BARAT", 24.6, 24.8, 26291, 78.55, 82.95, 59.11, 18.68),
+    ("PAPUA BARAT DAYA", 30.5, 31.0, 17385, 79.56, 80.64, 57.76, 16.49),
+    ("PAPUA", 24.7, 28.6, 16463, 76.71, 87.70, 58.41, 18.39),
+    ("PAPUA SELATAN", 25.7, 25.0, 36859, 65.06, 71.28, 43.88, 18.54),
+    ("PAPUA TENGAH", np.nan, 39.4, np.nan, 39.73, 83.21, 30.95, 30.41),
+    ("PAPUA PEGUNUNGAN", np.nan, 37.3, np.nan, 16.34, 32.89, 9.53, 26.34),
+]
 
-@st.cache_data
-def load_raw_dataset():
-    data_path = next((p for p in DATA_CANDIDATES if os.path.exists(p)), None)
-    if data_path is None:
-        return None, None
-    if data_path.endswith((".xlsx", ".xls")):
-        df = pd.read_excel(data_path)
-    else:
-        df = pd.read_csv(data_path)
+FEAT_COLS = [
+    "Sanitasi_Layak_Pct",
+    "Air_Minum_Layak_Pct",
+    "Hunian_Layak_Pct",
+    "Penduduk_Miskin_Pct",
+]
 
-    if "is_stunted" not in df.columns and "Malnutrition_Status" in df.columns:
-        df["is_stunted"] = (df["Malnutrition_Status"].astype(str).str.lower() == "stunted").astype(int)
-    if "Stunting_Label" not in df.columns and "is_stunted" in df.columns:
-        df["Stunting_Label"] = df["is_stunted"].map({1: "Stunted", 0: "Non-Stunted"})
-    return df, data_path
+FEAT_LABELS = {
+    "Penduduk_Miskin_Pct": "Penduduk Miskin (%)",
+    "Sanitasi_Layak_Pct": "Akses Sanitasi Layak (%)",
+    "Air_Minum_Layak_Pct": "Akses Air Minum Layak (%)",
+    "Hunian_Layak_Pct": "Akses Hunian Layak (%)",
+}
 
-
-@st.cache_resource
-def load_or_train_model(df_for_fallback):
-    # 1. Coba muat metadata terlebih dahulu jika ada
-    meta = None
-    if os.path.exists(META_PATH):
-        with open(META_PATH, "r", encoding="utf-8") as f:
-            meta = json.load(f)
-
-    # 2. Prioritas 1: muat format native XGBoost JSON (aman lintas versi Python/XGBoost)
-    if os.path.exists(MODEL_JSON_PATH) and meta is not None:
-        try:
-            m = XGBClassifier()
-            m.load_model(MODEL_JSON_PATH)
-            return m, meta
-        except Exception:
-            pass
-
-    # 3. Prioritas 2: muat joblib jika versi XGBoost cocok
-    if os.path.exists(MODEL_JOBLIB_PATH) and meta is not None:
-        try:
-            m = joblib.load(MODEL_JOBLIB_PATH)
-            return m, meta
-        except Exception:
-            pass
-
-    # 4. Fallback otomatis (~1-2 detik): latih ulang model XGBoost Skenario B persis sama & simpan ke JSON
-    if df_for_fallback is None:
-        return None, None
-
-    cat_base = [c for c in ["Exclusive_Breastfeeding", "Recent_Diarrhea", "Sanitation_Facility", "Wealth_Index"] if c in df_for_fallback.columns]
-    num_cols = [c for c in [
-        "Current_Weight_kg", "Height_cm", "MUAC_cm",
-        "Weight_for_Age_Z", "Height_for_Age_Z", "Weight_for_Height_Z",
-        "Child_Age_Months", "Birth_Weight_kg", "Mother_Age", "Mother_BMI",
-        "ANC_Visits", "Breastfeeding_Duration", "Dietary_Diversity_Score",
-        "Meal_Frequency", "Distance_to_Health_Center_km", "Household_Monthly_Income",
-    ] if c in df_for_fallback.columns]
-
-    df_enc = df_for_fallback.copy()
-    label_mappings = {}
-    encoded_cats = []
-    for col in cat_base:
-        le = LabelEncoder()
-        enc_col = f"{col}_encoded"
-        df_enc[enc_col] = le.fit_transform(df_enc[col].astype(str))
-        label_mappings[col] = {cls: int(idx) for idx, cls in enumerate(le.classes_)}
-        encoded_cats.append(enc_col)
-
-    feat_cols = num_cols + encoded_cats
-    X = df_enc[feat_cols]
-    y = df_enc["is_stunted"]
-    X_tr, _, y_tr, _ = train_test_split(X, y, test_size=0.20, random_state=42, stratify=y)
-    spw = (y_tr == 0).sum() / max((y_tr == 1).sum(), 1)
-
-    m = XGBClassifier(
-        n_estimators=100, learning_rate=0.1, max_depth=5,
-        scale_pos_weight=spw, eval_metric="logloss", random_state=42, n_jobs=-1
-    )
-    m.fit(X_tr, y_tr)
-
-    meta = {
-        "feature_cols": feat_cols,
-        "numeric_cols": num_cols,
-        "categorical_cols": cat_base,
-        "label_mappings": label_mappings,
-        "thresholds": {"low_max": 0.30, "high_min": 0.70},
-    }
-    try:
-        os.makedirs("model_artifacts", exist_ok=True)
-        m.save_model(MODEL_JSON_PATH)
-        with open(META_PATH, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2)
-    except Exception:
-        pass
-    return m, meta
+ZONA_COLORS = {
+    "Zona Merah (>=20%)": "#DC2626",
+    "Zona Kuning (14,4-19,9%)": "#F59E0B",
+    "Zona Hijau (<14,4%)": "#0F766E",
+    "Belum Tersedia di SSGI 2024": "#64748B",
+}
 
 
-@st.cache_data
-def enrich_with_risk(df, _model, _meta):
-    df = df.copy()
-    if "risk_prob" not in df.columns and _model is not None and _meta is not None:
-        df_tmp = df.copy()
-        for col, mapping in _meta["label_mappings"].items():
-            if col in df_tmp.columns:
-                df_tmp[f"{col}_encoded"] = df_tmp[col].astype(str).map(mapping).fillna(0).astype(int)
-        feat_cols = _meta["feature_cols"]
-        if all(c in df_tmp.columns for c in feat_cols):
-            df["risk_prob"] = _model.predict_proba(df_tmp[feat_cols])[:, 1]
+def prepare_dataframe(df_in: pd.DataFrame) -> pd.DataFrame:
+    df = df_in.copy()
+    num_cols = [
+        "Prevalensi_Stunting_2024_Pct",
+        "Prevalensi_Stunting_2023_Pct",
+        "Jumlah_Balita_Estimasi",
+        "Jumlah_Balita_Stunting_2024",
+        "Sanitasi_Layak_Pct",
+        "Air_Minum_Layak_Pct",
+        "Hunian_Layak_Pct",
+        "Penduduk_Miskin_Pct",
+    ]
+    for c in num_cols:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c].astype(str).str.replace(",", ".", regex=False), errors="coerce")
 
-    if "risk_category" not in df.columns and "risk_prob" in df.columns:
-        df["risk_category"] = np.where(
-            df["risk_prob"] < 0.30,
-            "Risiko Rendah",
-            np.where(df["risk_prob"] <= 0.70, "Risiko Sedang", "Risiko Tinggi"),
+    if "Jumlah_Balita_Stunting_2024" not in df.columns and "Estimasi_Balita_Stunted" in df.columns:
+        df["Jumlah_Balita_Stunting_2024"] = pd.to_numeric(df["Estimasi_Balita_Stunted"], errors="coerce")
+
+    if "Jumlah_Balita_Estimasi" not in df.columns:
+        df["Jumlah_Balita_Estimasi"] = np.where(
+            df["Prevalensi_Stunting_2024_Pct"] > 0,
+            np.round(df["Jumlah_Balita_Stunting_2024"] / (df["Prevalensi_Stunting_2024_Pct"] / 100.0)),
+            np.nan,
         )
+
+    df["Delta_Stunting_23_24"] = (df["Prevalensi_Stunting_2024_Pct"] - df["Prevalensi_Stunting_2023_Pct"]).round(2)
+
+    def assign_zona(val):
+        if pd.isna(val):
+            return "Belum Tersedia di SSGI 2024"
+        if val < 14.4:
+            return "Zona Hijau (<14,4%)"
+        if val < 20.0:
+            return "Zona Kuning (14,4-19,9%)"
+        return "Zona Merah (>=20%)"
+
+    df["Zona_Prioritas"] = df["Prevalensi_Stunting_2024_Pct"].apply(assign_zona)
+    df["is_prioritas_tinggi"] = np.where(
+        df["Prevalensi_Stunting_2024_Pct"].isna(),
+        np.nan,
+        (df["Prevalensi_Stunting_2024_Pct"] >= 20.0).astype(int),
+    )
     return df
 
 
-df_raw, loaded_file = load_raw_dataset()
-model, meta = load_or_train_model(df_raw)
-df_all = enrich_with_risk(df_raw, model, meta) if df_raw is not None else None
+@st.cache_data
+def load_default_dataset():
+    found = next((p for p in DATA_CANDIDATES if os.path.exists(p)), None)
+    if found is not None:
+        df_raw = pd.read_csv(found)
+        return prepare_dataframe(df_raw), f"File lokal: `{found}`"
 
-st.title("Dashboard Business Intelligence: Determinan, Prediksi & Optimasi Intervensi Stunting Balita")
-st.caption(
-    "Empat Pilar BI (Deskriptif · Diagnostik · Prediktif · Preskriptif) — "
-    "Mendukung Improving Health Care & Reducing Costs pada Layanan Posyandu dan Puskesmas"
+    rows = []
+    for prov, s24, s23, balita_stunt, san, air, hun, miskin in EMBEDDED_38_PROVINSI:
+        balita_est = round(balita_stunt / (s24 / 100.0)) if pd.notna(s24) and pd.notna(balita_stunt) else np.nan
+        rows.append(
+            {
+                "Provinsi": prov,
+                "Prevalensi_Stunting_2024_Pct": s24,
+                "Prevalensi_Stunting_2023_Pct": s23,
+                "Jumlah_Balita_Estimasi": balita_est,
+                "Jumlah_Balita_Stunting_2024": balita_stunt,
+                "Sanitasi_Layak_Pct": san,
+                "Air_Minum_Layak_Pct": air,
+                "Hunian_Layak_Pct": hun,
+                "Penduduk_Miskin_Pct": miskin,
+            }
+        )
+    return prepare_dataframe(pd.DataFrame(rows)), "Dataset terverifikasi bawaan (38 Provinsi Indonesia)"
+
+
+@st.cache_resource
+def train_models_36_prov(df_ml: pd.DataFrame):
+    X = df_ml[FEAT_COLS].copy()
+    y = df_ml["is_prioritas_tinggi"].astype(int).copy()
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+
+    model_defs = {
+        "Random Forest": RandomForestClassifier(
+            n_estimators=100, max_depth=4, class_weight="balanced", random_state=42
+        ),
+        "XGBoost": XGBClassifier(
+            n_estimators=60, max_depth=3, learning_rate=0.08, eval_metric="logloss", random_state=42
+        ),
+        "Logistic Regression": make_pipeline(
+            StandardScaler(), LogisticRegression(class_weight="balanced", random_state=42)
+        ),
+    }
+
+    perf_rows = []
+    for name, mdl in model_defs.items():
+        yp = cross_val_predict(mdl, X, y, cv=cv)
+        ypr = cross_val_predict(mdl, X, y, cv=cv, method="predict_proba")[:, 1]
+        perf_rows.append(
+            {
+                "Model": name,
+                "Accuracy": round(accuracy_score(y, yp), 4),
+                "Precision": round(precision_score(y, yp, zero_division=0), 4),
+                "Recall": round(recall_score(y, yp, zero_division=0), 4),
+                "F1-Score": round(f1_score(y, yp, zero_division=0), 4),
+                "ROC-AUC": round(roc_auc_score(y, ypr), 4),
+            }
+        )
+
+    perf_df = pd.DataFrame(perf_rows).sort_values("ROC-AUC", ascending=False).reset_index(drop=True)
+
+    rf_fit = model_defs["Random Forest"].fit(X, y)
+    xgb_fit = model_defs["XGBoost"].fit(X, y)
+    return perf_df, rf_fit, xgb_fit
+
+
+# ------------------------------------------------------------------------------
+# SIDEBAR: SUMBER DATA & FILTER GLOBAL
+# ------------------------------------------------------------------------------
+with st.sidebar:
+    st.markdown("### 🇮🇩 Kontrol Dashboard BI")
+    uploaded_csv = st.file_uploader(
+        "Unggah CSV 38 Provinsi (opsional)",
+        type=["csv"],
+        help="Biarkan kosong untuk langsung menggunakan dataset resmi 38 provinsi Indonesia (SSGI 2024, SKI 2023, BPS 2025/2026).",
+    )
+    if uploaded_csv is not None:
+        df_all = prepare_dataframe(pd.read_csv(uploaded_csv))
+        source_label = f"Unggahan pengguna: `{uploaded_csv.name}`"
+    else:
+        df_all, source_label = load_default_dataset()
+
+    st.caption(f"Sumber aktif: {source_label}")
+    st.markdown("---")
+    zona_filter = st.multiselect(
+        "Filter Zona Prioritas (Tab 1 & 2):",
+        options=[
+            "Zona Merah (>=20%)",
+            "Zona Kuning (14,4-19,9%)",
+            "Zona Hijau (<14,4%)",
+        ],
+        default=[
+            "Zona Merah (>=20%)",
+            "Zona Kuning (14,4-19,9%)",
+            "Zona Hijau (<14,4%)",
+        ],
+    )
+    st.markdown("---")
+    st.caption(
+        "**Sumber Data Resmi:**\n"
+        "- Prevalensi & Kasus 2024: SSGI 2024 Kemenkes RI (36 provinsi; Papua Tengah & Papua Pegunungan tidak ditampilkan karena keterbatasan sampel)\n"
+        "- Prevalensi 2023: Factsheet SKI 2023 BKPK Kemenkes (38 provinsi)\n"
+        "- Determinan Wilayah: BPS Susenas 2025 & Kemiskinan Maret 2026\n"
+        "- Standar Biaya: Juknis PMT Lokal Kemenkes 2025 & Pagu DAK Nonfisik Kemenkeu (Rp 8,97 T)"
+    )
+
+# Dataset 36 provinsi lengkap SSGI 2024 untuk pemodelan & simulasi APBN
+df_36 = df_all.dropna(subset=["Prevalensi_Stunting_2024_Pct"] + FEAT_COLS).copy()
+df_filtered = df_36[df_36["Zona_Prioritas"].isin(zona_filter)].copy() if zona_filter else df_36.copy()
+
+perf_df, rf_model, xgb_model = train_models_36_prov(df_36)
+df_36["Prob_Zona_Merah_XGB"] = xgb_model.predict_proba(df_36[FEAT_COLS])[:, 1]
+df_36["Prob_Zona_Merah_RF"] = rf_model.predict_proba(df_36[FEAT_COLS])[:, 1]
+
+# Hitung KPI default APBN (Juknis PMT Lokal Kemenkes 2025)
+BIAYA_HIJAU_DEF, BIAYA_KUNING_DEF, BIAYA_MERAH_DEF = 462_000, 924_000, 2_580_000
+PAGU_DAK_DEF = 8.97  # Triliun Rp
+
+
+def calc_apbn(df_in, b_hijau, b_kuning, b_merah):
+    d = df_in.copy()
+    d["Biaya_Satuan_BI_Rp"] = d["Zona_Prioritas"].map(
+        {
+            "Zona Hijau (<14,4%)": float(b_hijau),
+            "Zona Kuning (14,4-19,9%)": float(b_kuning),
+            "Zona Merah (>=20%)": float(b_merah),
+        }
+    ).astype(float)
+    d["Anggaran_Tanpa_BI_Miliar"] = (d["Jumlah_Balita_Stunting_2024"] * float(b_merah)) / 1e9
+    d["Anggaran_Dengan_BI_Miliar"] = (d["Jumlah_Balita_Stunting_2024"] * d["Biaya_Satuan_BI_Rp"]) / 1e9
+    tot_tanpa_T = float(d["Anggaran_Tanpa_BI_Miliar"].sum()) / 1000.0
+    tot_bi_T = float(d["Anggaran_Dengan_BI_Miliar"].sum()) / 1000.0
+    hemat_T = tot_tanpa_T - tot_bi_T
+    hemat_pct = (hemat_T / tot_tanpa_T * 100.0) if tot_tanpa_T > 0 else 0.0
+    return d, tot_tanpa_T, tot_bi_T, hemat_T, hemat_pct
+
+
+df_apbn_def, tot_tanpa_def, tot_bi_def, hemat_def, hemat_pct_def = calc_apbn(
+    df_36, BIAYA_HIJAU_DEF, BIAYA_KUNING_DEF, BIAYA_MERAH_DEF
 )
 
-if df_all is None or model is None:
-    st.warning(
-        "File dataset belum ditemukan di folder aplikasi ini. Pastikan file `stunting_cleaned.csv` "
-        "(atau `stunting_cleaned.csv.xlsx` / `stunting_dashboard_data.csv`) berada satu folder "
-        "dengan `dashboard_bi_stunting.py`."
-    )
-    st.stop()
-
 # ------------------------------------------------------------------------------
-# SIDEBAR FILTER INTERAKTIF
+# HEADER & 4 KPI CARDS UTAMA
 # ------------------------------------------------------------------------------
-st.sidebar.header("Filter Data Populasi")
-st.sidebar.caption(f"Sumber aktif: `{loaded_file}` ({len(df_all):,} baris)")
-
-df_f = df_all.copy()
-if "Region" in df_f.columns:
-    regions = sorted(df_f["Region"].dropna().unique().tolist())
-    sel_regions = st.sidebar.multiselect("Wilayah (Region)", regions, default=regions)
-    if sel_regions:
-        df_f = df_f[df_f["Region"].isin(sel_regions)]
-
-if "Residence_Type" in df_f.columns:
-    res_opts = sorted(df_f["Residence_Type"].dropna().unique().tolist())
-    sel_res = st.sidebar.multiselect("Tipe Tempat Tinggal", res_opts, default=res_opts)
-    if sel_res:
-        df_f = df_f[df_f["Residence_Type"].isin(sel_res)]
-
-if "Wealth_Index" in df_f.columns:
-    w_opts = sorted(df_f["Wealth_Index"].dropna().unique().tolist())
-    sel_w = st.sidebar.multiselect("Indeks Kesejahteraan (Wealth Index)", w_opts, default=w_opts)
-    if sel_w:
-        df_f = df_f[df_f["Wealth_Index"].isin(sel_w)]
-
-if "risk_category" in df_f.columns:
-    r_opts = ["Risiko Rendah", "Risiko Sedang", "Risiko Tinggi"]
-    sel_r = st.sidebar.multiselect("Kategori Risiko BI", r_opts, default=r_opts)
-    if sel_r:
-        df_f = df_f[df_f["risk_category"].isin(sel_r)]
-
-if len(df_f) == 0:
-    st.error("Tidak ada data yang cocok dengan kombinasi filter. Silakan perluas filter di sidebar.")
-    st.stop()
-
-# ------------------------------------------------------------------------------
-# 4 KARTU KPI EKSEKUTIF
-# ------------------------------------------------------------------------------
-n_total = len(df_f)
-n_stunted = int(df_f["is_stunted"].sum())
-prev_pct = (n_stunted / n_total) * 100
-n_high = int((df_f["risk_category"] == "Risiko Tinggi").sum()) if "risk_category" in df_f.columns else 0
-high_pct = (n_high / n_total) * 100
-
-cost_map_default = {"Risiko Rendah": 0.5, "Risiko Sedang": 2.0, "Risiko Tinggi": 3.5}
-blanket_m = (n_total * 3.5) / 1000.0
-bi_m = (df_f["risk_category"].map(cost_map_default).sum()) / 1000.0 if "risk_category" in df_f.columns else blanket_m
-save_m = blanket_m - bi_m
-save_pct = (save_m / blanket_m * 100) if blanket_m > 0 else 0.0
+st.title("Dashboard Business Intelligence: Stunting 38 Provinsi Indonesia & Crosscheck APBN RI")
+st.caption(
+    "Empat Pilar BI (Deskriptif · Diagnostik · Prediktif · Preskriptif) — "
+    "Berbasis Data Resmi SSGI 2024 Kemenkes, SKI 2023 BKPK, BPS 2025/2026, dan Pagu DAK Nonfisik APBN Kemenkeu"
+)
 
 k1, k2, k3, k4 = st.columns(4)
-k1.metric("Total Balita Dianalisis", f"{n_total:,}")
-k2.metric("Prevalensi Stunting", f"{prev_pct:.2f}%", f"{n_stunted:,} balita")
-k3.metric("Prioritas Risiko Tinggi", f"{n_high:,}", f"{high_pct:.1f}% populasi")
-k4.metric("Penghematan Anggaran (BI)", f"Rp {save_m:.2f} M", f"-{save_pct:.1f}% biaya")
+tot_balita_36 = int(df_36["Jumlah_Balita_Stunting_2024"].sum())
+n_merah = int((df_36["Zona_Prioritas"] == "Zona Merah (>=20%)").sum())
+balita_merah_jt = df_36.loc[df_36["Zona_Prioritas"] == "Zona Merah (>=20%)", "Jumlah_Balita_Stunting_2024"].sum() / 1e6
 
-st.divider()
+k1.metric("Total Balita Stunting (36 Prov)", f"{tot_balita_36:,}", "38 Prov Terdata (36 SSGI 2024)")
+k2.metric("Prevalensi Nasional SSGI 2024", "19,80%", "-1,7 pp vs SKI 2023 (21,5%)", delta_color="inverse")
+k3.metric("Provinsi Zona Merah (>=20%)", f"{n_merah} Provinsi", f"{balita_merah_jt:.2f} juta balita (51,7%)")
+k4.metric(
+    "Penghematan Anggaran (BI)",
+    f"Rp {hemat_def:.2f} T",
+    f"-{hemat_pct_def:.1f}% | {tot_bi_def / PAGU_DAK_DEF * 100:.1f}% Pagu DAK Nonfisik",
+    delta_color="inverse",
+)
 
-# ------------------------------------------------------------------------------
-# 4 TAB UTAMA SESUAI 4 PILAR BUSINESS INTELLIGENCE
-# ------------------------------------------------------------------------------
-tab1, tab2, tab3, tab4 = st.tabs([
-    "1. Deskriptif (Profil Populasi)",
-    "2. Diagnostik (Determinan)",
-    "3. Prediktif & Skrining Live",
-    "4. Preskriptif & Reducing Costs",
-])
+tab1, tab2, tab3, tab4 = st.tabs(
+    [
+        "1. Deskriptif (Profil 38 Provinsi)",
+        "2. Diagnostik (Determinan BPS)",
+        "3. Prediktif & Skrining Wilayah Live",
+        "4. Preskriptif & Crosscheck APBN RI",
+    ]
+)
 
-# ============================= TAB 1: DESKRIPTIF ==============================
+# ==============================================================================
+# TAB 1: DESKRIPTIF
+# ==============================================================================
 with tab1:
-    st.subheader("Profil Demografi, Status Gizi & Sebaran Antropometri")
-    c1, c2 = st.columns(2)
-    with c1:
-        if "Malnutrition_Status" in df_f.columns:
-            ms_vc = df_f["Malnutrition_Status"].value_counts().reset_index()
-            ms_vc.columns = ["Status Gizi", "Jumlah"]
-            fig1 = px.bar(
-                ms_vc, x="Status Gizi", y="Jumlah", color="Status Gizi", text="Jumlah",
-                color_discrete_map={"Normal": "#0F766E", "Underweight": "#2563EB", "Stunted": "#DC2626", "Wasted": "#D97706"},
-                title="Distribusi Status Gizi Balita (Malnutrition Status)"
-            )
-            fig1.update_traces(texttemplate="%{text:,}", textposition="outside")
-            fig1.update_layout(showlegend=False)
-            st.plotly_chart(fig1, use_container_width=True)
+    st.subheader("Profil Prevalensi Stunting, Tren 2023–2024, dan Beban Absolut per Provinsi")
 
-    with c2:
-        if "Height_for_Age_Z" in df_f.columns:
-            fig2 = px.histogram(
-                df_f, x="Height_for_Age_Z", nbins=35, color_discrete_sequence=["#0F766E"],
-                title="Distribusi Height-for-Age Z-Score (TB/U) vs Ambang WHO/Permenkes"
-            )
-            fig2.add_vline(x=-2.0, line_dash="dash", line_color="#DC2626", annotation_text="Batas Stunting (-2 SD)")
-            fig2.add_vline(x=-3.0, line_dash="dot", line_color="#991B1B", annotation_text="Severely Stunted (-3 SD)")
-            st.plotly_chart(fig2, use_container_width=True)
+    col_a, col_b = st.columns([1.25, 1])
+    with col_a:
+        df_rank = df_filtered.sort_values("Prevalensi_Stunting_2024_Pct", ascending=True)
+        fig_rank = px.bar(
+            df_rank,
+            x="Prevalensi_Stunting_2024_Pct",
+            y="Provinsi",
+            color="Zona_Prioritas",
+            color_discrete_map=ZONA_COLORS,
+            orientation="h",
+            hover_data={
+                "Prevalensi_Stunting_2023_Pct": True,
+                "Delta_Stunting_23_24": True,
+                "Jumlah_Balita_Stunting_2024": ":,",
+                "Penduduk_Miskin_Pct": True,
+                "Sanitasi_Layak_Pct": True,
+            },
+            labels={
+                "Prevalensi_Stunting_2024_Pct": "Prevalensi Stunting SSGI 2024 (%)",
+                "Provinsi": "",
+                "Zona_Prioritas": "Zona Prioritas",
+            },
+            title="Peringkat Prevalensi Stunting Provinsi (SSGI 2024)",
+            height=max(460, len(df_rank) * 20),
+        )
+        fig_rank.add_vline(x=19.8, line_dash="dash", line_color="#E2E8F0", annotation_text="Nasional 19,8%")
+        fig_rank.add_vline(x=14.4, line_dash="dot", line_color="#14B8A6", annotation_text="RPJPN 2029 (14,4%)")
+        fig_rank.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+        st.plotly_chart(fig_rank, use_container_width=True)
 
-    c3, c4 = st.columns(2)
-    with c3:
-        if "Child_Age_Months" in df_f.columns:
-            fig3 = px.histogram(
-                df_f, x="Child_Age_Months", nbins=30, color="Stunting_Label",
-                color_discrete_map={"Stunted": "#DC2626", "Non-Stunted": "#0F766E"},
-                barmode="overlay", opacity=0.7, title="Sebaran Usia Balita (Bulan) Berdasarkan Status Stunting"
-            )
-            st.plotly_chart(fig3, use_container_width=True)
-    with c4:
-        if "Wealth_Index" in df_f.columns:
-            fig4 = px.pie(df_f, names="Wealth_Index", hole=0.4, title="Proporsi Indeks Kesejahteraan Rumah Tangga")
-            st.plotly_chart(fig4, use_container_width=True)
+    with col_b:
+        top10_abs = df_filtered.sort_values("Jumlah_Balita_Stunting_2024", ascending=False).head(10).sort_values(
+            "Jumlah_Balita_Stunting_2024", ascending=True
+        )
+        fig_abs = px.bar(
+            top10_abs,
+            x="Jumlah_Balita_Stunting_2024",
+            y="Provinsi",
+            color="Zona_Prioritas",
+            color_discrete_map=ZONA_COLORS,
+            orientation="h",
+            text=top10_abs["Jumlah_Balita_Stunting_2024"].apply(lambda v: f"{int(v):,}"),
+            labels={"Jumlah_Balita_Stunting_2024": "Jumlah Balita Stunting (Jiwa)", "Provinsi": ""},
+            title="Top 10 Beban Absolut Balita Stunting (6 Prov = 52,0% Nasional)",
+            height=420,
+        )
+        fig_abs.update_traces(textposition="outside")
+        fig_abs.update_layout(showlegend=False, xaxis=dict(range=[0, top10_abs["Jumlah_Balita_Stunting_2024"].max() * 1.22]))
+        st.plotly_chart(fig_abs, use_container_width=True)
 
-# ============================= TAB 2: DIAGNOSTIK ==============================
+        # Perubahan 2023 -> 2024 (Top 6 Penurunan & Top 6 Kenaikan)
+        df_chg = pd.concat(
+            [
+                df_filtered.sort_values("Delta_Stunting_23_24").head(6),
+                df_filtered.sort_values("Delta_Stunting_23_24", ascending=False).head(6),
+            ]
+        ).drop_duplicates(subset=["Provinsi"]).sort_values("Delta_Stunting_23_24")
+        df_chg["Arah"] = np.where(df_chg["Delta_Stunting_23_24"] < 0, "Menurun (Membaik)", "Meningkat (Waspada)")
+        fig_chg = px.bar(
+            df_chg,
+            x="Delta_Stunting_23_24",
+            y="Provinsi",
+            color="Arah",
+            color_discrete_map={"Menurun (Membaik)": "#0F766E", "Meningkat (Waspada)": "#DC2626"},
+            orientation="h",
+            text=df_chg["Delta_Stunting_23_24"].apply(lambda v: f"{v:+.1f} pp"),
+            labels={"Delta_Stunting_23_24": "Perubahan 2023 → 2024 (poin persen)", "Provinsi": ""},
+            title="Dinamika SKI 2023 → SSGI 2024 (Penurunan & Kenaikan Terbesar)",
+            height=400,
+        )
+        fig_chg.add_vline(x=0, line_color="#94A3B8")
+        fig_chg.update_traces(textposition="outside")
+        fig_chg.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
+        st.plotly_chart(fig_chg, use_container_width=True)
+
+    st.info(
+        "**Catatan Cakupan 38 Provinsi:** Papua Tengah (SKI 2023: **39,4%**; Kemiskinan Maret 2026: **30,41%**; Sanitasi: **39,73%**) "
+        "dan Papua Pegunungan (SKI 2023: **37,3%**; Kemiskinan: **26,34%**; Sanitasi: **16,34%**) tidak ditampilkan pada tabel provinsi SSGI 2024 "
+        "akibat keterbatasan sampel representatif, namun tetap dicatat utuh pada tabel 38 provinsi di bawah dan menjadi prioritas cadangan anggaran."
+    )
+
+    with st.expander("Lihat Tabel Lengkap 38 Provinsi Indonesia (Siap Unduh CSV)", expanded=False):
+        st.dataframe(df_all, use_container_width=True, hide_index=True)
+        st.download_button(
+            "Unduh Dataset 38 Provinsi (CSV)",
+            data=df_all.to_csv(index=False).encode("utf-8"),
+            file_name="dataset_stunting_38_provinsi_indonesia_clean.csv",
+            mime="text/csv",
+        )
+
+# ==============================================================================
+# TAB 2: DIAGNOSTIK
+# ==============================================================================
 with tab2:
-    st.subheader("Perbandingan Indikator Klinis & Faktor Risiko Lingkungan")
+    st.subheader("Analisis Diagnostik: Korelasi & Perbandingan Determinan Wilayah BPS")
+
+    c_sel1, c_sel2 = st.columns([1.2, 1])
+    with c_sel1:
+        selected_feat = st.selectbox(
+            "Pilih Indikator Determinan Wilayah BPS:",
+            options=list(FEAT_LABELS.keys()),
+            format_func=lambda k: FEAT_LABELS[k],
+        )
+
+    rho_val, p_val = stats.spearmanr(df_filtered[selected_feat], df_filtered["Prevalensi_Stunting_2024_Pct"])
+    sig_text = (
+        "Sangat Signifikan (p < 0,001)"
+        if p_val < 0.001
+        else ("Signifikan (p < 0,05)" if p_val < 0.05 else ("Signifikan Marginal (p < 0,10)" if p_val < 0.10 else "Tidak Signifikan"))
+    )
+
     d1, d2 = st.columns(2)
     with d1:
-        num_choice = st.selectbox(
-            "Pilih Variabel Numerik untuk Dibandingkan (Stunted vs Non-Stunted):",
-            [c for c in ["Height_for_Age_Z", "Weight_for_Age_Z", "Weight_for_Height_Z", "Birth_Weight_kg", "MUAC_cm", "Dietary_Diversity_Score", "Household_Monthly_Income"] if c in df_f.columns]
+        fig_sc = px.scatter(
+            df_filtered,
+            x=selected_feat,
+            y="Prevalensi_Stunting_2024_Pct",
+            color="Zona_Prioritas",
+            color_discrete_map=ZONA_COLORS,
+            size="Jumlah_Balita_Stunting_2024",
+            hover_name="Provinsi",
+            hover_data={"Jumlah_Balita_Stunting_2024": ":,", "Prevalensi_Stunting_2023_Pct": True},
+            labels={
+                selected_feat: FEAT_LABELS[selected_feat],
+                "Prevalensi_Stunting_2024_Pct": "Prevalensi Stunting 2024 (%)",
+            },
+            title=f"{FEAT_LABELS[selected_feat]} vs Stunting 2024 (Spearman ρ = {rho_val:+.3f}, p = {p_val:.4f} — {sig_text})",
+            height=430,
         )
-        fig_box = px.box(
-            df_f, x="Stunting_Label", y=num_choice, color="Stunting_Label",
-            color_discrete_map={"Stunted": "#DC2626", "Non-Stunted": "#16A34A"},
-            title=f"Perbandingan {num_choice} Berdasarkan Status Stunting"
-        )
-        fig_box.update_traces(boxmean=True)
-        fig_box.update_layout(showlegend=False, xaxis_title="")
-        st.plotly_chart(fig_box, use_container_width=True)
+        # Tambahkan garis regresi linear
+        x_arr = df_filtered[selected_feat].values
+        y_arr = df_filtered["Prevalensi_Stunting_2024_Pct"].values
+        if len(x_arr) >= 2:
+            m_slope, b_int = np.polyfit(x_arr, y_arr, 1)
+            x_line = np.linspace(x_arr.min(), x_arr.max(), 50)
+            fig_sc.add_trace(
+                go.Scatter(
+                    x=x_line,
+                    y=m_slope * x_line + b_int,
+                    mode="lines",
+                    name="Garis Tren",
+                    line=dict(color="#94A3B8", dash="dash"),
+                )
+            )
+        fig_sc.add_hline(y=20.0, line_dash="dot", line_color="#DC2626", annotation_text="Ambang Zona Merah (20%)")
+        st.plotly_chart(fig_sc, use_container_width=True)
 
     with d2:
-        cat_choice = st.selectbox(
-            "Pilih Faktor Kategorikal untuk Melihat Prevalensi Stunting (%):",
-            [c for c in ["Wealth_Index", "Food_Security_Status", "Residence_Type", "Sanitation_Facility", "Drinking_Water_Source", "Recent_Diarrhea", "Exclusive_Breastfeeding", "Mother_Education"] if c in df_f.columns]
+        df_box = df_36.copy()
+        df_box["Kelompok"] = df_box["is_prioritas_tinggi"].map({0: "Non-Merah (<20%)", 1: "Zona Merah (>=20%)"})
+        fig_box = px.box(
+            df_box,
+            x="Kelompok",
+            y=selected_feat,
+            color="Kelompok",
+            points="all",
+            hover_name="Provinsi",
+            category_orders={"Kelompok": ["Non-Merah (<20%)", "Zona Merah (>=20%)"]},
+            color_discrete_map={"Non-Merah (<20%)": "#0F766E", "Zona Merah (>=20%)": "#DC2626"},
+            labels={selected_feat: FEAT_LABELS[selected_feat], "Kelompok": ""},
+            title=f"Perbandingan {FEAT_LABELS[selected_feat]}: Non-Merah vs Zona Merah (N = 36)",
+            height=430,
         )
-        prev_cat = df_f.groupby(cat_choice)["is_stunted"].mean().mul(100).reset_index()
-        prev_cat.columns = [cat_choice, "Prevalensi Stunting (%)"]
-        fig_cat = px.bar(
-            prev_cat, x=cat_choice, y="Prevalensi Stunting (%)", text="Prevalensi Stunting (%)",
-            color_discrete_sequence=["#0F5257"],
-            title=f"Prevalensi Stunting (%) Menurut {cat_choice}"
-        )
-        fig_cat.update_traces(texttemplate="%{text:.2f}%", textposition="outside")
-        st.plotly_chart(fig_cat, use_container_width=True)
+        fig_box.update_layout(showlegend=False)
+        st.plotly_chart(fig_box, use_container_width=True)
 
-# ===================== TAB 3: PREDIKTIF & SKRINING LIVE =======================
-with tab3:
-    st.subheader("Performa Model Klasifikasi (Skenario A vs B) & Simulasi Skrining Balita")
-
-    perf_csv = "output_tabel/Tabel_4_8_Perbandingan_Skenario_A_vs_B.csv"
-    if os.path.exists(perf_csv):
-        df_perf = pd.read_csv(perf_csv)
-    else:
-        df_perf = pd.DataFrame([
-            {"Skenario": "Skenario A (Non-Z-Score)", "Model": "XGBoost", "Accuracy": 0.5753, "Precision": 0.2316, "Recall": 0.3548, "F1-Score": 0.2802, "ROC-AUC": 0.5061},
-            {"Skenario": "Skenario B (Skrining Klinis)", "Model": "Logistic Regression", "Accuracy": 0.7057, "Precision": 0.4289, "Recall": 0.7940, "F1-Score": 0.5569, "ROC-AUC": 0.7321},
-            {"Skenario": "Skenario B (Skrining Klinis)", "Model": "Random Forest", "Accuracy": 0.7507, "Precision": 0.4795, "Recall": 0.8183, "F1-Score": 0.6047, "ROC-AUC": 0.8404},
-            {"Skenario": "Skenario B (Skrining Klinis)", "Model": "XGBoost (Terpilih)", "Accuracy": 0.7747, "Precision": 0.5094, "Recall": 0.8941, "F1-Score": 0.6490, "ROC-AUC": 0.8769},
-        ])
-    with st.expander("Lihat Ringkasan Evaluasi Model (5-Fold CV ROC-AUC XGBoost Skenario B = 0,8687 ± 0,0067)", expanded=False):
-        st.dataframe(df_perf, use_container_width=True, hide_index=True)
-
-    st.markdown("### Form Skrining Dini Balita (Posyandu / Puskesmas)")
-    feature_cols = meta["feature_cols"]
-    label_mappings = meta["label_mappings"]
-
-    with st.form("form_skrining"):
-        fc1, fc2 = st.columns(2)
-        with fc1:
-            st.markdown("**A. Antropometri & Klinis**")
-            child_age = st.slider("Usia Balita (Bulan)", 1, 59, 24)
-            birth_weight = st.number_input("Berat Lahir (kg)", 1.0, 5.5, 2.8, step=0.1)
-            curr_weight = st.number_input("Berat Saat Ini (kg)", 2.0, 25.0, 9.8, step=0.1)
-            height_cm = st.number_input("Tinggi / Panjang Badan (cm)", 40.0, 120.0, 79.0, step=0.5)
-            muac_cm = st.number_input("LILA / MUAC (cm)", 8.0, 20.0, 12.8, step=0.1)
-            haz = st.number_input("Z-Score TB/U (Height-for-Age)", -6.0, 4.0, -2.4, step=0.1)
-            waz = st.number_input("Z-Score BB/U (Weight-for-Age)", -6.0, 4.0, -1.8, step=0.1)
-            whz = st.number_input("Z-Score BB/TB (Weight-for-Height)", -6.0, 4.0, -0.8, step=0.1)
-        with fc2:
-            st.markdown("**B. Pola Asuh, Ibu, Sanitasi & Ekonomi**")
-            mother_age = st.slider("Usia Ibu (Tahun)", 15, 50, 27)
-            mother_bmi = st.number_input("BMI Ibu (kg/m²)", 14.0, 40.0, 20.5, step=0.1)
-            anc_visits = st.slider("Kunjungan ANC Saat Hamil", 0, 10, 4)
-            bf_duration = st.slider("Durasi Menyusui (Bulan)", 0, 24, 12)
-            dds = st.slider("Skor Keragaman Pangan (1–8)", 1, 8, 3)
-            meal_freq = st.slider("Frekuensi Makan / Hari", 1, 5, 3)
-            dist_km = st.number_input("Jarak ke Puskesmas (km)", 0.1, 50.0, 10.0, step=0.5)
-            income = st.number_input("Pendapatan Bulanan Keluarga", 500.0, 25000.0, 4500.0, step=250.0)
-            excl_bf = st.selectbox("ASI Eksklusif", list(label_mappings["Exclusive_Breastfeeding"].keys()))
-            diarrhea = st.selectbox("Riwayat Diare Baru-baru Ini", list(label_mappings["Recent_Diarrhea"].keys()))
-            sanitation = st.selectbox("Fasilitas Sanitasi", list(label_mappings["Sanitation_Facility"].keys()))
-            wealth = st.selectbox("Indeks Kesejahteraan (Wealth Index)", list(label_mappings["Wealth_Index"].keys()))
-
-        submitted = st.form_submit_button("Analisis Risiko & Rekomendasi Intervensi", type="primary")
-
-    if submitted:
-        inp = {
-            "Current_Weight_kg": curr_weight, "Height_cm": height_cm, "MUAC_cm": muac_cm,
-            "Weight_for_Age_Z": waz, "Height_for_Age_Z": haz, "Weight_for_Height_Z": whz,
-            "Child_Age_Months": child_age, "Birth_Weight_kg": birth_weight,
-            "Mother_Age": mother_age, "Mother_BMI": mother_bmi, "ANC_Visits": anc_visits,
-            "Breastfeeding_Duration": bf_duration, "Dietary_Diversity_Score": dds,
-            "Meal_Frequency": meal_freq, "Distance_to_Health_Center_km": dist_km,
-            "Household_Monthly_Income": income,
-            "Exclusive_Breastfeeding_encoded": label_mappings["Exclusive_Breastfeeding"][excl_bf],
-            "Recent_Diarrhea_encoded": label_mappings["Recent_Diarrhea"][diarrhea],
-            "Sanitation_Facility_encoded": label_mappings["Sanitation_Facility"][sanitation],
-            "Wealth_Index_encoded": label_mappings["Wealth_Index"][wealth],
-        }
-        X_new = pd.DataFrame([[inp[c] for c in feature_cols]], columns=feature_cols)
-        prob = float(model.predict_proba(X_new)[0, 1])
-
-        override_note = ""
-        if prob >= 0.70 or haz < -3.0:
-            tier = "RISIKO TINGGI (Prioritas Medis)"
-            paket = "Paket Medis & Gizi Intensif (Rp 3,5 Jt/thn)"
-            if prob < 0.70 and haz < -3.0:
-                override_note = "Status dinaikkan otomatis oleh Clinical Safety Override (TB/U < −3,0 SD / Severely Stunted sesuai Permenkes No. 2/2020)."
-        elif prob >= 0.30:
-            tier = "RISIKO SEDANG (Pengawasan)"
-            paket = "Paket PMT Lokal & WASH (Rp 2,0 Jt/thn)"
-        else:
-            tier = "RISIKO RENDAH (Pemeliharaan)"
-            paket = "Paket Edukasi & Posyandu (Rp 0,5 Jt/thn)"
-
-        r1, r2, r3 = st.columns(3)
-        r1.metric("Skor Probabilitas XGBoost", f"{prob * 100:.1f}%")
-        if "TINGGI" in tier:
-            r2.error(tier)
-        elif "SEDANG" in tier:
-            r2.warning(tier)
-        else:
-            r2.success(tier)
-        r3.info(paket)
-
-        if override_note:
-            st.warning(override_note)
-
-        st.markdown("**Rekomendasi Aksi Operasional (Posyandu / Puskesmas):**")
-        if "TINGGI" in tier:
-            st.write("- Rujuk segera ke Puskesmas / Dokter Spesialis Anak untuk evaluasi klinis, tata laksana gizi intensif, dan pemantauan pertumbuhan mingguan.")
-        elif "SEDANG" in tier:
-            st.write("- Berikan Pemberian Makanan Tambahan (PMT) berbasis protein hewani lokal, konseling MP-ASI, dan pantau tren tinggi badan bulanan.")
-        else:
-            st.write("- Pertahankan pola makan bergizi seimbang dan lakukan penimbangan serta pengukuran tinggi badan rutin setiap bulan di Posyandu.")
-        if haz < -2.0:
-            st.write(f"- Nilai Z-score TB/U ({haz:.1f} SD) di bawah batas −2,0 SD: wajib verifikasi pengukuran tinggi/panjang badan.")
-        if birth_weight < 2.5:
-            st.write("- Riwayat BBLR (< 2,5 kg): lakukan pemantauan catch-up growth berkala.")
-        if dds < 4:
-            st.write("- Keragaman pangan rendah: tambahkan minimal 1 porsi protein hewani harian (telur, ikan, ayam).")
-        if str(diarrhea).lower() == "yes" or str(sanitation).lower() == "unimproved":
-            st.write("- Faktor infeksi/sanitasi terdeteksi: lakukan edukasi PHBS, pemberian zinc/oralit bila diare, dan perbaikan sanitasi (WASH).")
-
-# ================== TAB 4: PRESKRIPTIF & REDUCING COSTS =======================
-with tab4:
-    st.subheader("Stratifikasi Risiko, Simulasi Penghematan Biaya (Reducing Costs) & ROI")
-
-    st.markdown("**Pengaturan Asumsi Biaya Intervensi (What-If Simulator — Rp Juta / Balita / Tahun):**")
-    s1, s2, s3, s4 = st.columns(4)
-    c_low = s1.number_input("Paket Risiko Rendah (Rp Jt)", 0.1, 5.0, 0.5, step=0.1)
-    c_med = s2.number_input("Paket Risiko Sedang (Rp Jt)", 0.5, 10.0, 2.0, step=0.25)
-    c_high = s3.number_input("Paket Risiko Tinggi (Rp Jt)", 1.0, 15.0, 3.5, step=0.25)
-    c_loss = s4.number_input("Beban Dampak Stunting (Rp Jt)", 5.0, 50.0, 15.0, step=1.0)
-
-    unit_c = {"Risiko Rendah": c_low, "Risiko Sedang": c_med, "Risiko Tinggi": c_high}
-    seg_order = ["Risiko Rendah", "Risiko Sedang", "Risiko Tinggi"]
-    sim_rows = []
-    for cat in seg_order:
-        sub = df_f[df_f["risk_category"] == cat]
-        n_c = len(sub)
-        p_avg = float(sub["risk_prob"].mean()) if n_c > 0 else 0.0
-        exp_loss = p_avg * c_loss
-        roi = ((exp_loss - unit_c[cat]) / unit_c[cat] * 100) if unit_c[cat] > 0 else 0.0
-        sim_rows.append({
-            "Kategori Risiko": cat,
-            "Jumlah Balita": n_c,
-            "Prob. Rata-rata": round(p_avg, 3),
-            "Biaya Pencegahan (Rp Jt)": unit_c[cat],
-            "Estimasi Beban Dampak (Rp Jt)": round(exp_loss, 2),
-            "ROI (%)": round(roi, 1),
-            "Total Anggaran (Rp Miliar)": round((n_c * unit_c[cat]) / 1000.0, 2),
-        })
-    sim_df = pd.DataFrame(sim_rows)
-    tot_blanket = (len(df_f) * c_high) / 1000.0
-    tot_bi = sim_df["Total Anggaran (Rp Miliar)"].sum()
-    hemat_rp = tot_blanket - tot_bi
-    hemat_pct = (hemat_rp / tot_blanket * 100) if tot_blanket > 0 else 0.0
-
-    p1, p2 = st.columns(2)
-    with p1:
-        fig_pie = px.pie(
-            sim_df, names="Kategori Risiko", values="Jumlah Balita",
-            color="Kategori Risiko",
-            color_discrete_map={"Risiko Rendah": "#16A34A", "Risiko Sedang": "#F59E0B", "Risiko Tinggi": "#DC2626"},
-            hole=0.35, title="Distribusi Stratifikasi Risiko Balita"
-        )
-        st.plotly_chart(fig_pie, use_container_width=True)
-
-    with p2:
-        fig_sav = go.Figure(data=[
-            go.Bar(
-                x=["Tanpa BI (Intervensi Merata)", "Dengan BI (Stratified Targeting)"],
-                y=[tot_blanket, tot_bi],
-                marker_color=["#94A3B8", "#0F766E"],
-                text=[f"Rp {tot_blanket:.2f} M", f"Rp {tot_bi:.2f} M"],
-                textposition="outside",
-            )
-        ])
-        fig_sav.update_layout(
-            title=f"Perbandingan Total Anggaran: Hemat Rp {hemat_rp:.2f} Miliar ({hemat_pct:.1f}%)",
-            yaxis_title="Total Anggaran (Miliar Rupiah)",
-            yaxis_range=[0, tot_blanket * 1.2],
-        )
-        st.plotly_chart(fig_sav, use_container_width=True)
-
-    fig_roi = px.bar(
-        sim_df, x="Kategori Risiko", y="ROI (%)", color="Kategori Risiko", text="ROI (%)",
-        color_discrete_map={"Risiko Rendah": "#16A34A", "Risiko Sedang": "#F59E0B", "Risiko Tinggi": "#DC2626"},
-        title="Return on Investment (ROI) Pencegahan Stunting per Segmen Risiko"
+    st.markdown("#### Heatmap Korelasi Spearman Antarindikator Wilayah BPS & Stunting 2024")
+    corr_cols = ["Prevalensi_Stunting_2024_Pct", "Penduduk_Miskin_Pct", "Sanitasi_Layak_Pct", "Air_Minum_Layak_Pct", "Hunian_Layak_Pct"]
+    corr_mat = df_36[corr_cols].corr(method="spearman").round(2)
+    fig_hm = px.imshow(
+        corr_mat,
+        text_auto=True,
+        color_continuous_scale="RdBu_r",
+        zmin=-1,
+        zmax=1,
+        aspect="auto",
+        height=390,
     )
-    fig_roi.update_traces(texttemplate="%{text:.1f}%", textposition="outside")
-    fig_roi.update_layout(showlegend=False)
-    st.plotly_chart(fig_roi, use_container_width=True)
+    st.plotly_chart(fig_hm, use_container_width=True)
 
-    st.dataframe(sim_df, use_container_width=True, hide_index=True)
+# ==============================================================================
+# TAB 3: PREDIKTIF & SKRINING WILAYAH LIVE
+# ==============================================================================
+with tab3:
+    st.subheader("Evaluasi Model Klasifikasi Zona Merah (5-Fold Stratified CV) & Simulator Risiko Wilayah")
+
+    p_col1, p_col2 = st.columns([1.1, 1])
+    with p_col1:
+        st.markdown("**Perbandingan Performa 3 Model (N = 36 Provinsi, 4 Fitur Determinan BPS)**")
+        st.dataframe(perf_df, use_container_width=True, hide_index=True)
+
+        df_m = perf_df.melt(
+            id_vars="Model",
+            value_vars=["Accuracy", "Precision", "Recall", "F1-Score", "ROC-AUC"],
+            var_name="Metrik",
+            value_name="Skor",
+        )
+        fig_perf = px.bar(
+            df_m,
+            x="Metrik",
+            y="Skor",
+            color="Model",
+            barmode="group",
+            text=df_m["Skor"].apply(lambda v: f"{v:.2f}"),
+            color_discrete_map={
+                "Random Forest": "#0F766E",
+                "XGBoost": "#D97706",
+                "Logistic Regression": "#64748B",
+            },
+            height=340,
+        )
+        fig_perf.update_traces(textposition="outside")
+        fig_perf.update_layout(yaxis=dict(range=[0, 0.95]))
+        st.plotly_chart(fig_perf, use_container_width=True)
+
+    with p_col2:
+        imp_df = pd.DataFrame(
+            {
+                "Fitur": [FEAT_LABELS[c] for c in FEAT_COLS],
+                "Random Forest": rf_model.feature_importances_,
+                "XGBoost": xgb_model.feature_importances_,
+            }
+        ).sort_values("Random Forest", ascending=True)
+        fig_imp = px.bar(
+            imp_df.melt(id_vars="Fitur", var_name="Model", value_name="Importance"),
+            x="Importance",
+            y="Fitur",
+            color="Model",
+            barmode="group",
+            orientation="h",
+            color_discrete_map={"Random Forest": "#0F766E", "XGBoost": "#D97706"},
+            title="Kontribusi Fitur Pendorong Zona Merah (Feature Importance)",
+            height=430,
+        )
+        st.plotly_chart(fig_imp, use_container_width=True)
+
+    st.markdown("---")
+    st.markdown("### Simulator Skrining Risiko Wilayah Live (What-If Policy Simulator)")
+    st.caption(
+        "Uji bagaimana perbaikan indikator kemiskinan, sanitasi, air minum, dan hunian layak memengaruhi "
+        "probabilitas sebuah provinsi masuk Zona Merah Stunting (>=20%)."
+    )
+
+    preset_prov = st.selectbox(
+        "Muat Nilai Awal dari Provinsi (opsional):",
+        options=["-- Input Manual --"] + sorted(df_all["Provinsi"].tolist()),
+    )
+    if preset_prov != "-- Input Manual --":
+        r_pre = df_all[df_all["Provinsi"] == preset_prov].iloc[0]
+        v_miskin, v_san, v_air, v_hun = (
+            float(r_pre["Penduduk_Miskin_Pct"]),
+            float(r_pre["Sanitasi_Layak_Pct"]),
+            float(r_pre["Air_Minum_Layak_Pct"]),
+            float(r_pre["Hunian_Layak_Pct"]),
+        )
+    else:
+        v_miskin, v_san, v_air, v_hun = 10.0, 85.0, 88.0, 65.0
+
+    s1, s2, s3, s4 = st.columns(4)
+    in_miskin = s1.slider("Penduduk Miskin (%)", 1.0, 35.0, v_miskin, 0.1)
+    in_san = s2.slider("Sanitasi Layak (%)", 10.0, 100.0, v_san, 0.5)
+    in_air = s3.slider("Air Minum Layak (%)", 20.0, 100.0, v_air, 0.5)
+    in_hun = s4.slider("Hunian Layak (%)", 5.0, 100.0, v_hun, 0.5)
+
+    X_live = pd.DataFrame(
+        [
+            {
+                "Sanitasi_Layak_Pct": in_san,
+                "Air_Minum_Layak_Pct": in_air,
+                "Hunian_Layak_Pct": in_hun,
+                "Penduduk_Miskin_Pct": in_miskin,
+            }
+        ]
+    )
+    prob_rf = float(rf_model.predict_proba(X_live)[0, 1]) * 100.0
+    prob_xgb = float(xgb_model.predict_proba(X_live)[0, 1]) * 100.0
+    prob_avg = (prob_rf + prob_xgb) / 2.0
+
+    res_c1, res_c2, res_c3 = st.columns(3)
+    res_c1.metric("Probabilitas Zona Merah (Random Forest)", f"{prob_rf:.1f}%")
+    res_c2.metric("Probabilitas Zona Merah (XGBoost)", f"{prob_xgb:.1f}%")
+    if prob_avg >= 60.0:
+        res_c3.error(f"**PRIORITAS TINGGI (Zona Merah — {prob_avg:.1f}%)**\nRekomendasi: Paket Intensif Rp 2,58 Juta/balita + akselerasi WASH & pengentasan kemiskinan.")
+    elif prob_avg >= 40.0:
+        res_c3.warning(f"**PRIORITAS SEDANG (Zona Kuning — {prob_avg:.1f}%)**\nRekomendasi: PMT Pangan Lokal 56 hari (Rp 924.000/balita) & pengawasan berkala.")
+    else:
+        res_c3.success(f"**RISIKO RENDAH (Zona Hijau — {prob_avg:.1f}%)**\nRekomendasi: Pemantauan rutin & PMT edukatif 28 hari (Rp 462.000/balita).")
+
+# ==============================================================================
+# TAB 4: PRESKRIPTIF & CROSSCHECK APBN RI
+# ==============================================================================
+with tab4:
+    st.subheader("Simulasi Optimasi Anggaran & Crosscheck Pagu DAK Nonfisik APBN RI")
+
+    st.markdown("**Kalibrasi Parameter Biaya Satuan (Default Resmi: Juknis PMT Lokal Kemenkes 2025 — Rp 16.500/hari)**")
+    b1, b2, b3, b4 = st.columns(4)
+    in_b_hijau = b1.number_input("Zona Hijau (Rp/balita — 28 hr)", min_value=100_000, max_value=2_000_000, value=462_000, step=50_000)
+    in_b_kuning = b2.number_input("Zona Kuning (Rp/balita — 56 hr)", min_value=200_000, max_value=3_000_000, value=924_000, step=50_000)
+    in_b_merah = b3.number_input("Zona Merah (Rp/balita — Intensif)", min_value=500_000, max_value=6_000_000, value=2_580_000, step=100_000)
+    in_pagu = b4.number_input("Pagu DAK Nonfisik APBN (Triliun Rp)", min_value=1.0, max_value=30.0, value=8.97, step=0.1)
+
+    df_apbn_live, tot_tanpa_T, tot_bi_T, hemat_T, hemat_pct = calc_apbn(df_36, in_b_hijau, in_b_kuning, in_b_merah)
+    sisa_pagu_T = in_pagu - tot_bi_T
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Tanpa BI (Merata Intensif)", f"Rp {tot_tanpa_T:.2f} T", f"{tot_tanpa_T / in_pagu * 100:.1f}% dari Pagu")
+    m2.metric("Dengan BI (Stratified Wilayah)", f"Rp {tot_bi_T:.2f} T", f"{tot_bi_T / in_pagu * 100:.1f}% dari Pagu")
+    m3.metric("Penghematan Anggaran", f"Rp {hemat_T:.2f} T", f"-{hemat_pct:.1f}% biaya", delta_color="inverse")
+    m4.metric(
+        "Ruang Fiskal Sisa Pagu",
+        f"Rp {sisa_pagu_T:.2f} T",
+        "Masuk Pagu APBN" if sisa_pagu_T >= 0 else "Melebihi Pagu (Defisit)",
+        delta_color="normal" if sisa_pagu_T >= 0 else "inverse",
+    )
+
+    g1, g2 = st.columns(2)
+    with g1:
+        fig_apbn = go.Figure(
+            data=[
+                go.Bar(
+                    x=["Tanpa BI\n(Merata Intensif)", "Dengan BI\n(Stratified Wilayah)", "Pagu DAK Nonfisik\nStunting (Kemenkeu)"],
+                    y=[tot_tanpa_T, tot_bi_T, in_pagu],
+                    marker_color=["#94A3B8", "#0F766E", "#D97706"],
+                    text=[f"Rp {tot_tanpa_T:.2f} T", f"Rp {tot_bi_T:.2f} T", f"Rp {in_pagu:.2f} T"],
+                    textposition="outside",
+                    width=0.52,
+                )
+            ]
+        )
+        fig_apbn.update_layout(
+            title=f"Crosscheck Efisiensi Anggaran BI vs Pagu DAK Nonfisik APBN (Hemat {hemat_pct:.1f}%)",
+            yaxis_title="Anggaran (Triliun Rupiah)",
+            yaxis=dict(range=[0, max(tot_tanpa_T, tot_bi_T, in_pagu) * 1.22]),
+            height=420,
+        )
+        st.plotly_chart(fig_apbn, use_container_width=True)
+
+    with g2:
+        zona_sum = (
+            df_apbn_live.groupby("Zona_Prioritas", as_index=False)
+            .agg(
+                Jumlah_Provinsi=("Provinsi", "count"),
+                Total_Balita=("Jumlah_Balita_Stunting_2024", "sum"),
+                Tanpa_BI_T=("Anggaran_Tanpa_BI_Miliar", lambda s: s.sum() / 1000.0),
+                Dengan_BI_T=("Anggaran_Dengan_BI_Miliar", lambda s: s.sum() / 1000.0),
+            )
+        )
+        fig_z = px.bar(
+            zona_sum.melt(
+                id_vars="Zona_Prioritas",
+                value_vars=["Tanpa_BI_T", "Dengan_BI_T"],
+                var_name="Skenario",
+                value_name="Triliun_Rp",
+            ),
+            x="Zona_Prioritas",
+            y="Triliun_Rp",
+            color="Skenario",
+            barmode="group",
+            text_auto=".2f",
+            color_discrete_map={"Tanpa_BI_T": "#94A3B8", "Dengan_BI_T": "#0F766E"},
+            labels={"Triliun_Rp": "Anggaran (Triliun Rp)", "Zona_Prioritas": ""},
+            title="Perbandingan Kebutuhan Anggaran per Zona Prioritas",
+            height=420,
+        )
+        st.plotly_chart(fig_z, use_container_width=True)
+
+    st.success(
+        f"**Rekomendasi Alokasi Cadangan:** Dengan skema BI berjenjang, kebutuhan dana turun menjadi **Rp {tot_bi_T:.2f} T** "
+        f"({tot_bi_T / in_pagu * 100:.1f}% dari pagu DAK Nonfisik Rp {in_pagu:.2f} T). Sisa ruang fiskal sebesar **Rp {max(0.0, sisa_pagu_T):.2f} T** "
+        "dapat diprioritaskan untuk afirmasi intervensi gizi intensif di **Papua Tengah** dan **Papua Pegunungan** serta penguatan surveilans e-PPGBM "
+        "di 11 provinsi yang mengalami kenaikan prevalensi pada 2024."
+    )
+
+    st.markdown("#### Tabel Rincian Simulasi Anggaran 36 Provinsi")
+    cols_show = [
+        "Provinsi",
+        "Zona_Prioritas",
+        "Prevalensi_Stunting_2024_Pct",
+        "Jumlah_Balita_Stunting_2024",
+        "Biaya_Satuan_BI_Rp",
+        "Anggaran_Tanpa_BI_Miliar",
+        "Anggaran_Dengan_BI_Miliar",
+    ]
+    st.dataframe(
+        df_apbn_live[cols_show].sort_values("Anggaran_Dengan_BI_Miliar", ascending=False),
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.download_button(
+        "Unduh Hasil Simulasi APBN 36 Provinsi (CSV)",
+        data=df_apbn_live.to_csv(index=False).encode("utf-8"),
+        file_name="Hasil_Simulasi_APBN_38_Provinsi.csv",
+        mime="text/csv",
+    )
